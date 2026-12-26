@@ -25,7 +25,7 @@
 // Disk layout:
 // [ boot block | sb block | log | inode blocks | free bit map | data blocks ]
 
-int nbitmap = FSSIZE / BPB + 1;
+int nbitmap = (FSSIZE + BPB - 1) / BPB;
 int ninodeblocks = NINODES / IPB + 1;
 int nlog = LOGBLOCKS + 1; // Header followed by LOGBLOCKS data blocks.
 int nmeta;   // Number of meta blocks (boot, sb, nlog, inode, bitmap)
@@ -79,6 +79,7 @@ main(int argc, char *argv[])
   struct dinode din;
 
   static_assert(sizeof(int) == 4, "Integers must be 4 bytes!");
+  static_assert(sizeof(struct dinode) == 64, "On-disk inode must be 64 bytes!");
 
   if (argc < 2) {
     fprintf(stderr, "Usage: mkfs fs.img files...\n");
@@ -241,16 +242,38 @@ void
 balloc(int used)
 {
   uchar buf[BSIZE];
-  int i;
 
   printf("balloc: first %d blocks have been allocated\n", used);
-  assert(used < BPB);
-  bzero(buf, BSIZE);
-  for (i = 0; i < used; i++) {
-    buf[i / 8] = buf[i / 8] | (0x1 << (i % 8));
+  assert(used <= FSSIZE);
+  for (int base = 0; base < used; base += BPB) {
+    bzero(buf, BSIZE);
+    for (int i = 0; i < BPB && base + i < used; i++)
+      buf[i / 8] |= 1 << (i % 8);
+    wsect(xint(sb.bmapstart) + base / BPB, buf);
   }
-  printf("balloc: write bitmap block at sector %d\n", sb.bmapstart);
-  wsect(sb.bmapstart, buf);
+}
+
+// The image is zeroed before files are added.
+static uint
+allocblock(void)
+{
+  if (freeblock >= FSSIZE) {
+    fprintf(stderr, "mkfs: out of blocks\n");
+    exit(1);
+  }
+  return freeblock++;
+}
+
+static uint
+indirect_block(uint block, uint index)
+{
+  uint entries[NINDIRECT];
+  rsect(block, entries);
+  if (entries[index] == 0) {
+    entries[index] = xint(allocblock());
+    wsect(block, entries);
+  }
+  return xint(entries[index]);
 }
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -262,7 +285,6 @@ iappend(uint inum, void *xp, int n)
   uint fbn, off, n1;
   struct dinode din;
   char buf[BSIZE];
-  uint indirect[NINDIRECT];
   uint x;
 
   rinode(inum, &din);
@@ -271,21 +293,21 @@ iappend(uint inum, void *xp, int n)
   while (n > 0) {
     fbn = off / BSIZE;
     assert(fbn < MAXFILE);
-    if (fbn < NDIRECT) {
-      if (xint(din.addrs[fbn]) == 0) {
-        din.addrs[fbn] = xint(freeblock++);
-      }
-      x = xint(din.addrs[fbn]);
-    } else {
-      if (xint(din.addrs[NDIRECT]) == 0) {
-        din.addrs[NDIRECT] = xint(freeblock++);
-      }
-      rsect(xint(din.addrs[NDIRECT]), (char *)indirect);
-      if (indirect[fbn - NDIRECT] == 0) {
-        indirect[fbn - NDIRECT] = xint(freeblock++);
-        wsect(xint(din.addrs[NDIRECT]), (char *)indirect);
-      }
-      x = xint(indirect[fbn - NDIRECT]);
+    uint slot = fbn;
+    if (fbn >= NDIRECT + NINDIRECT)
+      slot = NDIRECT + 1;
+    else if (fbn >= NDIRECT)
+      slot = NDIRECT;
+
+    if (din.addrs[slot] == 0)
+      din.addrs[slot] = xint(allocblock());
+    x = xint(din.addrs[slot]);
+    if (fbn >= NDIRECT + NINDIRECT) {
+      uint index = fbn - NDIRECT - NINDIRECT;
+      uint child = indirect_block(x, index / NINDIRECT);
+      x = indirect_block(child, index % NINDIRECT);
+    } else if (fbn >= NDIRECT) {
+      x = indirect_block(x, fbn - NDIRECT);
     }
     n1 = min(n, (fbn + 1) * BSIZE - off);
     rsect(x, buf);
